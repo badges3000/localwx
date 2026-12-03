@@ -106,18 +106,71 @@ PARAM_CONFIGS = {
 DWD_BASE_URL = "https://opendata.dwd.de/weather/nwp/icon-d2/grib"
 
 
-def get_latest_model_run():
+def _dwd_file_exists(date_str, hour_str, step, var="ww", timeout=10):
     """
-    Ermittelt den neuesten verfügbaren ICON-D2 Modell-Lauf auf dem DWD Open Data Server.
+    Prüft per HTTP-HEAD, ob eine bestimmte DWD ICON-D2 GRIB2-Datei auf dem Server existiert.
     """
+    step_str = f"{step:03d}"
+    file_name = f"icon-d2_germany_regular-lat-lon_single-level_{date_str}{hour_str}_{step_str}_2d_{var}.grib2.bz2"
+    url = f"{DWD_BASE_URL}/{hour_str}/{var}/{file_name}"
+    try:
+        req = urllib.request.Request(
+            url,
+            method='HEAD',
+            headers={'User-Agent': 'localwx-MultiModel-Generator/2.0'}
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return response.status == 200
+    except Exception:
+        return False
+
+
+def get_latest_model_run(probe_vars=None, max_lookback_runs=8):
+    """
+    Ermittelt den neuesten tatsächlich verfügbaren ICON-D2 Modell-Lauf auf dem DWD Open Data Server.
+    Prüft zuerst auf vollständige 48h-Läufe (Step 001 + Step 048) und fällt bei Verzögerungen oder
+    DWD-Ausfällen automatisch in 3h-Schritten (bis 24h zurück) auf den letzten verfügbaren Lauf zurück.
+    """
+    if not probe_vars:
+        probe_vars = ['ww', 'tot_prec']
+
     now = datetime.now(timezone.utc)
-    check_time = now - timedelta(hours=1, minutes=45)
-    run_hour = (check_time.hour // 3) * 3
-    run_date = check_time.replace(hour=run_hour, minute=0, second=0, microsecond=0)
-    
-    date_str = run_date.strftime("%Y%m%d")
-    hour_str = f"{run_hour:02d}"
-    return date_str, hour_str, run_date
+    # Starte beim neuesten theoretisch möglichen Lauf (~1h nach Laufstart);
+    # unvollständige Läufe werden durch die HEAD-Prüfung sicher übersprungen.
+    check_time = now - timedelta(hours=1)
+    latest_run_hour = (check_time.hour // 3) * 3
+    latest_run_date = check_time.replace(hour=latest_run_hour, minute=0, second=0, microsecond=0)
+
+    candidates = []
+    for i in range(max_lookback_runs):
+        run_date = latest_run_date - timedelta(hours=3 * i)
+        date_str = run_date.strftime("%Y%m%d")
+        hour_str = f"{run_date.hour:02d}"
+        candidates.append((date_str, hour_str, run_date))
+
+    # Durchgang 1: Vollständiger 48h-Lauf
+    for idx, (date_str, hour_str, run_date) in enumerate(candidates):
+        if all(
+            _dwd_file_exists(date_str, hour_str, 1, v) and
+            _dwd_file_exists(date_str, hour_str, 48, v)
+            for v in probe_vars
+        ):
+            if idx > 0:
+                print(f"⚠️ Erwarteter DWD-Lauf nicht verfügbar – nutze Fallback-Lauf: {date_str} {hour_str}:00 UTC")
+            return date_str, hour_str, run_date
+        print(f"ℹ️ DWD-Lauf {date_str} {hour_str}z nicht vollständig verfügbar (48h-Check), prüfe älteren Lauf...")
+
+    # Durchgang 2: Teil-Lauf mit mindestens 24h Vorhersagehorizont
+    for date_str, hour_str, run_date in candidates:
+        if all(
+            _dwd_file_exists(date_str, hour_str, 1, v) and
+            _dwd_file_exists(date_str, hour_str, 24, v)
+            for v in probe_vars
+        ):
+            print(f"⚠️ Nur Teil-Lauf (≥24h) verfügbar – nutze Fallback-Lauf: {date_str} {hour_str}:00 UTC")
+            return date_str, hour_str, run_date
+
+    return None, None, None
 
 
 def download_dwd_file(date_str, hour_str, step, var="ww", temp_dir="./tmp_grib"):
@@ -530,7 +583,7 @@ def render_grib_to_png(grib_path, output_png_path, scale_type='sigwx', target_si
         return _save_mercator_webp(rgba_array, meta, output_png_path)
     except Exception as e:
         print(f"Fehler beim Rendern von {grib_path}: {e}")
-        return [[43.18, -3.94], [58.08, 20.34]], None
+        return None
 
 
 def render_hourly_precip_diff(grib_curr_path, grib_prev_path, output_webp_path):
@@ -650,10 +703,11 @@ def process_single_step(step, date_str, hour_str, run_date, param_key, output_di
     return step, None, None, None
 
 
-def upload_directory_to_ftp(local_dir, remote_folder):
+def upload_directory_to_ftp(local_dir, remote_folder, files_to_upload=None):
     """
     Lädt alle generierten Dateien (.webp, .png, .json) per FTPS in das Verzeichnis data/{remote_folder}/
     sowie in das Netcup Domain-Wurzelverzeichnis localwx/data/{remote_folder}/ hoch.
+    Bilddateien werden stets vor meta.json hochgeladen, damit Clients nie inkonsistente Metadaten lesen.
     """
     server = os.environ.get('FTP_SERVER')
     user = os.environ.get('FTP_USERNAME')
@@ -662,6 +716,20 @@ def upload_directory_to_ftp(local_dir, remote_folder):
     if not server or not user or not password:
         print(f"ℹ️ Keine FTP-Zugangsdaten. Überspringe Upload für {remote_folder}.")
         return
+
+    if files_to_upload is not None:
+        files = [f for f in files_to_upload if os.path.exists(os.path.join(local_dir, f))]
+    else:
+        files = [f for f in os.listdir(local_dir) if f.endswith('.webp') or f.endswith('.png') or f.endswith('.json')]
+
+    image_files = sorted(f for f in files if f.endswith('.webp') or f.endswith('.png'))
+    json_files = sorted(f for f in files if f.endswith('.json'))
+
+    if not image_files:
+        print(f"⚠️ Keine Bilddateien für '{remote_folder}' vorhanden – überspringe FTP-Upload, um bestehende Serverdaten zu schützen.")
+        return
+
+    ordered_files = image_files + json_files
 
     print(f"\n📡 Verbinde mit FTP-Server für '{remote_folder}'...")
 
@@ -694,8 +762,7 @@ def upload_directory_to_ftp(local_dir, remote_folder):
         target_paths.append(['localwx', 'data', remote_folder])
     target_paths.append(['data', remote_folder])
 
-    files = [f for f in os.listdir(local_dir) if f.endswith('.webp') or f.endswith('.png') or f.endswith('.json')]
-    print(f"📤 Lade {len(files)} Dateien für '{remote_folder}' hoch...")
+    print(f"📤 Lade {len(ordered_files)} Dateien für '{remote_folder}' hoch (Bilder zuerst, meta.json zuletzt)...")
 
     for path_segments in target_paths:
         try:
@@ -712,7 +779,7 @@ def upload_directory_to_ftp(local_dir, remote_folder):
             
             target_str = "/".join(path_segments)
             uploaded_count = 0
-            for filename in sorted(files):
+            for filename in ordered_files:
                 local_path = os.path.join(local_dir, filename)
                 with open(local_path, 'rb') as f_in:
                     ftp.storbinary(f"STOR {filename}", f_in)
@@ -785,8 +852,21 @@ def process_parameter(param_key, date_str, hour_str, run_date, max_steps=48):
             except Exception as e:
                 print(f"⚠️ Fehler bei [{param_key}] Schritt {step}: {e}")
 
-    # Frames sortieren & meta.json schreiben
+    # Frames sortieren & Mindestanzahl echter DWD-Frames prüfen (Schutz gegen leeres Überschreiben)
     metadata["frames"] = [results[s] for s in sorted(results.keys())]
+
+    real_frames_count = sum(
+        1 for f in metadata["frames"]
+        if not (param_key == 'precip_rate' and f["step"] == 0)
+    )
+    min_required_frames = min(12, max(1, max_steps // 2))
+
+    if real_frames_count < min_required_frames:
+        print(
+            f"❌ ABBRUCH für '{param_key}': Nur {real_frames_count} echte Frames gerendert "
+            f"(Minimum: {min_required_frames}). Bestehende meta.json & Bilder auf dem Server werden NICHT überschrieben!"
+        )
+        return False
 
     meta_path = os.path.join(output_dir, "meta.json")
     with open(meta_path, 'w', encoding='utf-8') as f:
@@ -794,8 +874,10 @@ def process_parameter(param_key, date_str, hour_str, run_date, max_steps=48):
 
     print(f"✨ Parameter '{param_key}' abgeschlossen ({len(metadata['frames'])} Frames).")
 
-    # Upload
-    upload_directory_to_ftp(output_dir, folder)
+    # Upload (nur tatsächlich erzeugte Frames + meta.json am Ende)
+    files_to_upload = [f["file"] for f in metadata["frames"]] + ["meta.json"]
+    upload_directory_to_ftp(output_dir, folder, files_to_upload=files_to_upload)
+    return True
 
 
 def main():
@@ -811,19 +893,39 @@ def main():
     start_time = time.time()
     print("🚀 Starte DWD ICON-D2 Multi-Parameter Generator (localwx PRO)...")
 
-    date_str, hour_str, run_date = get_latest_model_run()
-    print(f"📅 DWD Modell-Lauf: {date_str} {hour_str}:00 UTC")
-
     if args.param == 'all':
         active_params = ['precip_rate', 'sigwx', 'wind', 'cape', 'rain', 'snow']
+        probe_vars = ['ww', 'tot_prec']
     else:
         active_params = [args.param]
+        probe_vars = [PARAM_CONFIGS[args.param]['dwd_var'].split('+')[0]]
 
+    date_str, hour_str, run_date = get_latest_model_run(probe_vars=probe_vars)
+    if not date_str:
+        print("❌ FEHLER: Kein verfügbarer DWD ICON-D2 Modell-Lauf in den letzten 24 Stunden gefunden.")
+        print("🛡️ Bestehende Daten auf dem Server bleiben unverändert.")
+        sys.exit(1)
+
+    print(f"📅 DWD Modell-Lauf: {date_str} {hour_str}:00 UTC")
+
+    succeeded = []
+    failed = []
     for p in active_params:
-        process_parameter(p, date_str, hour_str, run_date)
+        ok = process_parameter(p, date_str, hour_str, run_date)
+        if ok:
+            succeeded.append(p)
+        else:
+            failed.append(p)
 
     duration = round(time.time() - start_time, 1)
-    print(f"\n🎉 GESAMT-ERFOLG: Alle {len(active_params)} Modell-Karten in {duration} Sekunden verarbeitet!")
+    if not succeeded:
+        print(f"\n❌ FEHLGESCHLAGEN: Kein einziger Parameter konnte nach {duration} Sekunden erzeugt werden ({', '.join(failed)}).")
+        sys.exit(1)
+
+    if failed:
+        print(f"\n⚠️ TEIL-ERFOLG nach {duration} Sekunden: OK={', '.join(succeeded)} | Übersprungen={', '.join(failed)}")
+    else:
+        print(f"\n🎉 GESAMT-ERFOLG: Alle {len(succeeded)} Modell-Karten in {duration} Sekunden verarbeitet!")
 
 
 if __name__ == "__main__":
