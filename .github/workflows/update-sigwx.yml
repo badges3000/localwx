@@ -29,7 +29,7 @@ jobs:
         # Schnelle non-interaktive Installation (nur libeccodes0, IPv4 erzwungen)
         run: |
           sudo apt-get update -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=10 -y
-          sudo apt-get install -y --no-install-recommends libeccodes0 bzip2
+          sudo apt-get install -y --no-install-recommends libeccodes0 libaec0 bzip2
           sudo ln -sf /usr/lib/x86_64-linux-gnu/libeccodes.so.0 /usr/lib/x86_64-linux-gnu/libeccodes.so 2>/dev/null || true
 
       - name: Install Python Dependencies
