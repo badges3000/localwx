@@ -34,6 +34,12 @@ try:
 except ImportError:
     ECCODES_AVAILABLE = False
 
+try:
+    from scipy.spatial import cKDTree
+    SCIPY_AVAILABLE = True
+except ImportError:
+    SCIPY_AVAILABLE = False
+
 
 # ==============================================================================
 # PARAMETER- & FARBSKALEN-DEFINITIONEN
@@ -103,21 +109,29 @@ PARAM_CONFIGS = {
     }
 }
 
-DWD_BASE_URL = "https://opendata.dwd.de/weather/nwp/icon-d2/grib"
+DWD_BASE_URL = "https://opendata.dwd.de/weather/nwp/v1/m/icon-d2/p"
 
 
-def _dwd_file_exists(date_str, hour_str, step, var="ww", timeout=10):
+def _build_dwd_v1_url(run_date, step, var="ww"):
     """
-    Prüft per HTTP-HEAD, ob eine bestimmte DWD ICON-D2 GRIB2-Datei auf dem Server existiert.
+    Erzeugt die DWD Open Data v1 URL für ICON-D2 (natives Ikosaeder-Gitter, unkomprimiertes GRIB2).
+    Beispiel: .../v1/m/icon-d2/p/WW/r/2026-12-04T09%3A00/s/PT001H00M.grib2
     """
-    step_str = f"{step:03d}"
-    file_name = f"icon-d2_germany_regular-lat-lon_single-level_{date_str}{hour_str}_{step_str}_2d_{var}.grib2.bz2"
-    url = f"{DWD_BASE_URL}/{hour_str}/{var}/{file_name}"
+    param_upper = var.upper()
+    run_iso = run_date.strftime("%Y-%m-%dT%H%%3A00")
+    return f"{DWD_BASE_URL}/{param_upper}/r/{run_iso}/s/PT{step:03d}H00M.grib2"
+
+
+def _dwd_file_exists(run_date, step, var="ww", timeout=10):
+    """
+    Prüft per HTTP-HEAD, ob eine bestimmte DWD ICON-D2 v1 GRIB2-Datei auf dem Server existiert.
+    """
+    url = _build_dwd_v1_url(run_date, step, var)
     try:
         req = urllib.request.Request(
             url,
             method='HEAD',
-            headers={'User-Agent': 'localwx-MultiModel-Generator/2.0'}
+            headers={'User-Agent': 'localwx-MultiModel-Generator/3.0'}
         )
         with urllib.request.urlopen(req, timeout=timeout) as response:
             return response.status == 200
@@ -127,17 +141,17 @@ def _dwd_file_exists(date_str, hour_str, step, var="ww", timeout=10):
 
 def get_latest_model_run(probe_vars=None, max_lookback_runs=8):
     """
-    Ermittelt den neuesten tatsächlich verfügbaren ICON-D2 Modell-Lauf auf dem DWD Open Data Server.
-    Prüft zuerst auf vollständige 48h-Läufe (Step 001 + Step 048) und fällt bei Verzögerungen oder
-    DWD-Ausfällen automatisch in 3h-Schritten (bis 24h zurück) auf den letzten verfügbaren Lauf zurück.
+    Ermittelt den neuesten tatsächlich verfügbaren ICON-D2 Modell-Lauf auf dem DWD Open Data v1 Server.
+    Prüft zuerst auf vollständige 48h-Läufe (CLAT/CLON + Step 001 & Step 048) und fällt bei Verzögerungen
+    oder Ausfällen automatisch in 3h-Schritten (bis 24h zurück) auf den letzten verfügbaren Lauf zurück.
     """
     if not probe_vars:
         probe_vars = ['ww', 'tot_prec']
 
     now = datetime.now(timezone.utc)
-    # Starte beim neuesten theoretisch möglichen Lauf (~1h nach Laufstart);
+    # Starte beim neuesten theoretisch möglichen Lauf (~45 Min nach Laufstart);
     # unvollständige Läufe werden durch die HEAD-Prüfung sicher übersprungen.
-    check_time = now - timedelta(hours=1)
+    check_time = now - timedelta(minutes=45)
     latest_run_hour = (check_time.hour // 3) * 3
     latest_run_date = check_time.replace(hour=latest_run_hour, minute=0, second=0, microsecond=0)
 
@@ -148,12 +162,16 @@ def get_latest_model_run(probe_vars=None, max_lookback_runs=8):
         hour_str = f"{run_date.hour:02d}"
         candidates.append((date_str, hour_str, run_date))
 
-    # Durchgang 1: Vollständiger 48h-Lauf
+    # Durchgang 1: Vollständiger 48h-Lauf inkl. Gitterkoordinaten (CLAT/CLON)
     for idx, (date_str, hour_str, run_date) in enumerate(candidates):
-        if all(
-            _dwd_file_exists(date_str, hour_str, 1, v) and
-            _dwd_file_exists(date_str, hour_str, 48, v)
-            for v in probe_vars
+        if (
+            _dwd_file_exists(run_date, 0, 'CLAT') and
+            _dwd_file_exists(run_date, 0, 'CLON') and
+            all(
+                _dwd_file_exists(run_date, 1, v) and
+                _dwd_file_exists(run_date, 48, v)
+                for v in probe_vars
+            )
         ):
             if idx > 0:
                 print(f"⚠️ Erwarteter DWD-Lauf nicht verfügbar – nutze Fallback-Lauf: {date_str} {hour_str}:00 UTC")
@@ -162,10 +180,14 @@ def get_latest_model_run(probe_vars=None, max_lookback_runs=8):
 
     # Durchgang 2: Teil-Lauf mit mindestens 24h Vorhersagehorizont
     for date_str, hour_str, run_date in candidates:
-        if all(
-            _dwd_file_exists(date_str, hour_str, 1, v) and
-            _dwd_file_exists(date_str, hour_str, 24, v)
-            for v in probe_vars
+        if (
+            _dwd_file_exists(run_date, 0, 'CLAT') and
+            _dwd_file_exists(run_date, 0, 'CLON') and
+            all(
+                _dwd_file_exists(run_date, 1, v) and
+                _dwd_file_exists(run_date, 24, v)
+                for v in probe_vars
+            )
         ):
             print(f"⚠️ Nur Teil-Lauf (≥24h) verfügbar – nutze Fallback-Lauf: {date_str} {hour_str}:00 UTC")
             return date_str, hour_str, run_date
@@ -173,36 +195,42 @@ def get_latest_model_run(probe_vars=None, max_lookback_runs=8):
     return None, None, None
 
 
-def download_dwd_file(date_str, hour_str, step, var="ww", temp_dir="./tmp_grib"):
+def download_dwd_file(date_str, hour_str, step, var="ww", temp_dir="./tmp_grib", run_date=None):
     """
-    Lädt eine einzelne DWD ICON-D2 GRIB2.bz2 Datei herunter und entpackt sie.
+    Lädt eine einzelne DWD ICON-D2 v1 GRIB2-Datei direkt herunter (kein .bz2 mehr im v1-Schema).
     """
     os.makedirs(temp_dir, exist_ok=True)
+    if run_date is None:
+        run_date = datetime.strptime(f"{date_str}{hour_str}", "%Y%m%d%H").replace(tzinfo=timezone.utc)
+
     step_str = f"{step:03d}"
-    file_name = f"icon-d2_germany_regular-lat-lon_single-level_{date_str}{hour_str}_{step_str}_2d_{var}.grib2"
-    bz2_file_name = f"{file_name}.bz2"
-    url = f"{DWD_BASE_URL}/{hour_str}/{var}/{bz2_file_name}"
-    
-    bz2_path = os.path.join(temp_dir, bz2_file_name)
+    file_name = f"icon-d2_{date_str}{hour_str}_{step_str}_{var.lower()}.grib2"
     grib_path = os.path.join(temp_dir, file_name)
 
     if os.path.exists(grib_path) and os.path.getsize(grib_path) > 1000:
         return grib_path
 
-    try:
-        req = urllib.request.Request(url, headers={'User-Agent': 'localwx-MultiModel-Generator/2.0'})
-        with urllib.request.urlopen(req, timeout=25) as response, open(bz2_path, 'wb') as out_file:
-            out_file.write(response.read())
+    url = _build_dwd_v1_url(run_date, step, var)
 
-        with bz2.BZ2File(bz2_path, 'rb') as f_in, open(grib_path, 'wb') as f_out:
-            f_out.write(f_in.read())
-
-        if os.path.exists(bz2_path):
-            os.remove(bz2_path)
-
-        return grib_path
-    except Exception:
-        return None
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'localwx-MultiModel-Generator/3.0'})
+            with urllib.request.urlopen(req, timeout=25) as response:
+                raw_data = response.read()
+            if url.endswith('.bz2'):
+                raw_data = bz2.decompress(raw_data)
+            with open(grib_path, 'wb') as out_file:
+                out_file.write(raw_data)
+            return grib_path
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            if attempt == 0:
+                time.sleep(0.5)
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.5)
+    return None
 
 
 # ==============================================================================
@@ -455,6 +483,114 @@ def colorize_snow(grid_2d):
 # ==============================================================================
 
 _SIGWX_WARP_CACHE = {}
+_ICOSAHEDRAL_MAPPER = None
+
+
+def _latlon_to_unit_xyz(lat_deg, lon_deg):
+    """Wandelt Lat/Lon in Grad in 3D-Einheitskugel-Koordinaten für exakte geodätische KDTree-Abstände um."""
+    lat_r = np.radians(lat_deg)
+    lon_r = np.radians(lon_deg)
+    cos_lat = np.cos(lat_r)
+    return np.column_stack((
+        cos_lat * np.cos(lon_r),
+        cos_lat * np.sin(lon_r),
+        np.sin(lat_r),
+    ))
+
+
+def _read_raw_grib_values(grib_path):
+    """Liest das 1D-Wertearray aus einer GRIB2-Datei (z. B. CLAT / CLON)."""
+    with open(grib_path, 'rb') as f:
+        gid = eccodes.codes_grib_new_from_file(f)
+        if gid is None:
+            return None
+        try:
+            return eccodes.codes_get_values(gid)
+        finally:
+            eccodes.codes_release(gid)
+
+
+def init_icosahedral_mercator_mapper(date_str, hour_str, run_date, target_h=1400, target_w=1400):
+    """
+    Lädt CLAT/CLON des DWD ICON-D2 Ikosaeder-Gitters einmalig und erzeugt eine
+    ultra-schnelle 1:1 Index-Lookup-Tabelle direkt ins Web-Mercator-Raster (EPSG:3857, 1400x1400).
+    """
+    global _ICOSAHEDRAL_MAPPER
+
+    if not ECCODES_AVAILABLE or not SCIPY_AVAILABLE:
+        print("❌ FEHLER: eccodes oder scipy nicht verfügbar – Ikosaeder-Mapping nicht möglich.")
+        return False
+
+    t0 = time.time()
+    grid_dir = "./tmp_grid"
+    clat_path = download_dwd_file(date_str, hour_str, 0, var='CLAT', temp_dir=grid_dir, run_date=run_date)
+    clon_path = download_dwd_file(date_str, hour_str, 0, var='CLON', temp_dir=grid_dir, run_date=run_date)
+    if not clat_path or not clon_path:
+        print("❌ FEHLER: Konnte CLAT/CLON Gitterkoordinaten nicht vom DWD v1 Server laden.")
+        return False
+
+    try:
+        clat = _read_raw_grib_values(clat_path)
+        clon = _read_raw_grib_values(clon_path)
+    finally:
+        _cleanup_files(clat_path, clon_path)
+
+    if clat is None or clon is None or len(clat) != len(clon) or len(clat) < 1000:
+        print("❌ FEHLER: Ungültige CLAT/CLON Koordinaten-Dateien.")
+        return False
+
+    # Automatische Erkennung Radiant vs. Grad (ICON-NetCDF nutzt oft rad, GRIB2 meist Grad)
+    if np.nanmax(np.abs(clat)) <= 2.0 and np.nanmax(np.abs(clon)) <= 6.5:
+        clat = np.degrees(clat)
+        clon = np.degrees(clon)
+
+    # Längengrade auf [-180, 180] normalisieren
+    clon = ((clon + 180.0) % 360.0) - 180.0
+
+    finite_mask = np.isfinite(clat) & np.isfinite(clon) & (np.abs(clat) <= 90.0) & (np.abs(clon) <= 180.0)
+    min_lat = round(float(np.min(clat[finite_mask])), 2)
+    max_lat = round(float(np.max(clat[finite_mask])), 2)
+    min_lon = round(float(np.min(clon[finite_mask])), 2)
+    max_lon = round(float(np.max(clon[finite_mask])), 2)
+
+    if not (40.0 <= min_lat <= 46.0 and 55.0 <= max_lat <= 60.0 and -6.0 <= min_lon <= 0.0 and 17.0 <= max_lon <= 24.0):
+        min_lat, max_lat = 43.18, 58.08
+        min_lon, max_lon = -3.94, 20.34
+
+    # Exaktes Web-Mercator-Zielgitter (Nord = Zeile 0, Süd = Zeile target_h-1)
+    y_merc_max = np.log(np.tan(np.pi / 4.0 + np.radians(max_lat) / 2.0))
+    y_merc_min = np.log(np.tan(np.pi / 4.0 + np.radians(min_lat) / 2.0))
+    y_merc_grid = np.linspace(y_merc_max, y_merc_min, target_h)
+    target_lats = np.degrees(2.0 * np.arctan(np.exp(y_merc_grid)) - np.pi / 2.0)
+    target_lons = np.linspace(min_lon, max_lon, target_w)
+    lon_2d, lat_2d = np.meshgrid(target_lons, target_lats)
+
+    src_xyz = _latlon_to_unit_xyz(clat, clon)
+    dst_xyz = _latlon_to_unit_xyz(lat_2d.ravel(), lon_2d.ravel())
+
+    tree = cKDTree(src_xyz)
+    # ICON-D2 Zellabstand ~2.2 km -> 12 km Schwelle maskiert saubere Polygon-Ränder ohne Löcher
+    max_chord = 12.0 / 6371.0
+    dists, idx = tree.query(dst_xyz, distance_upper_bound=max_chord, workers=-1)
+
+    n_points = len(clat)
+    valid_mask = (idx < n_points) & np.isfinite(dists)
+    safe_idx = np.where(valid_mask, idx, 0).astype(np.int32).reshape((target_h, target_w))
+    valid_mask_2d = valid_mask.reshape((target_h, target_w))
+
+    _ICOSAHEDRAL_MAPPER = {
+        "n_points": n_points,
+        "safe_idx": safe_idx,
+        "valid_mask": valid_mask_2d,
+        "bounds": [[min_lat, min_lon], [max_lat, max_lon]],
+        "min_lat": min_lat,
+        "max_lat": max_lat,
+        "min_lon": min_lon,
+        "max_lon": max_lon,
+    }
+    print(f"🗺️ ICON-D2 Ikosaeder-Mercator-Mapper initialisiert ({n_points:,} Zellen -> {target_w}x{target_h}, Bounds {min_lat}..{max_lat}°N / {min_lon}..{max_lon}°E in {time.time() - t0:.2f}s)")
+    return True
+
 
 def reproject_rgba_to_web_mercator(rgba_array, lat_min=43.18, lat_max=58.08, target_h=1400, target_w=1400):
     """
@@ -494,12 +630,52 @@ COLORIZERS = {
 
 
 def _read_grib_field(grib_path):
-    """Liest Gitterwerte und Geometrie-Metadaten aus einer GRIB2-Datei."""
+    """
+    Liest Gitterwerte und Geometrie-Metadaten aus einer GRIB2-Datei.
+    Unterstützt sowohl DWD v1 Ikosaeder-Gitter (GridDefTemplate 101 -> direktes Web-Mercator-Mapping)
+    als auch reguläre Lat/Lon-Gitter.
+    """
     with open(grib_path, 'rb') as f:
         gid = eccodes.codes_grib_new_from_file(f)
         if gid is None:
             return None
         try:
+            # Exakte Gültigkeits-Uhrzeit aus dem GRIB-Header lesen
+            exact_valid_iso = None
+            try:
+                valid_date = str(eccodes.codes_get(gid, 'validityDate'))
+                valid_time_int = eccodes.codes_get(gid, 'validityTime')
+                valid_time_str = f"{valid_time_int:04d}"
+                valid_dt = datetime.strptime(f"{valid_date}{valid_time_str}", "%Y%m%d%H%M").replace(tzinfo=timezone.utc)
+                exact_valid_iso = valid_dt.isoformat()
+            except Exception:
+                pass
+
+            try:
+                grid_template = eccodes.codes_get(gid, 'gridDefinitionTemplateNumber')
+            except Exception:
+                grid_template = 0
+
+            values = eccodes.codes_get_values(gid)
+
+            # DWD v1 natives Ikosaeder-Gitter (Template 101)
+            if grid_template == 101 or _ICOSAHEDRAL_MAPPER is not None and len(values) == _ICOSAHEDRAL_MAPPER["n_points"]:
+                mapper = _ICOSAHEDRAL_MAPPER
+                if mapper is None or len(values) != mapper["n_points"]:
+                    return None
+                grid_2d = np.where(mapper["valid_mask"], values[mapper["safe_idx"]], np.nan)
+                meta = (
+                    mapper["min_lat"],
+                    mapper["min_lon"],
+                    mapper["max_lat"],
+                    mapper["max_lon"],
+                    0,
+                    exact_valid_iso,
+                    True,  # bereits in EPSG:3857 Web-Mercator (Nord oben)
+                )
+                return grid_2d, meta
+
+            # Fallback: Klassisches reguläres Lat/Lon-Gitter (Template 0)
             Ni = eccodes.codes_get(gid, 'Ni')
             Nj = eccodes.codes_get(gid, 'Nj')
 
@@ -520,44 +696,39 @@ def _read_grib_field(grib_path):
             if lon_last > 180:
                 lon_last -= 360
 
-            # Exakte Gültigkeits-Uhrzeit aus dem GRIB-Header lesen
-            exact_valid_iso = None
-            try:
-                valid_date = str(eccodes.codes_get(gid, 'validityDate'))
-                valid_time_int = eccodes.codes_get(gid, 'validityTime')
-                valid_time_str = f"{valid_time_int:04d}"
-                valid_dt = datetime.strptime(f"{valid_date}{valid_time_str}", "%Y%m%d%H%M").replace(tzinfo=timezone.utc)
-                exact_valid_iso = valid_dt.isoformat()
-            except Exception:
-                pass
-
             j_scans_pos = eccodes.codes_get(gid, 'jScansPositively')
-            grid_2d = eccodes.codes_get_values(gid).reshape((Nj, Ni))
-            return grid_2d, (lat_first, lon_first, lat_last, lon_last, j_scans_pos, exact_valid_iso)
+            grid_2d = values.reshape((Nj, Ni))
+            return grid_2d, (lat_first, lon_first, lat_last, lon_last, j_scans_pos, exact_valid_iso, False)
         finally:
             eccodes.codes_release(gid)
 
 
 def _save_mercator_webp(rgba_array, meta, output_webp_path):
-    """Entzerrt ein RGBA-Array nach EPSG:3857 (Web-Mercator) und speichert es verlustfrei als WebP."""
-    lat_first, lon_first, lat_last, lon_last, j_scans_pos, exact_valid_iso = meta
-
-    # Falls Scan von Süd nach Nord läuft, vertikal spiegeln (Nord oben)
-    if j_scans_pos == 1:
-        rgba_array = np.flipud(rgba_array)
+    """Entzerrt ein RGBA-Array (falls nötig) nach EPSG:3857 (Web-Mercator) und speichert es verlustfrei als WebP."""
+    if len(meta) == 7:
+        lat_first, lon_first, lat_last, lon_last, j_scans_pos, exact_valid_iso, is_mercator = meta
+    else:
+        lat_first, lon_first, lat_last, lon_last, j_scans_pos, exact_valid_iso = meta
+        is_mercator = False
 
     min_lat = round(min(lat_first, lat_last), 2)
     max_lat = round(max(lat_first, lat_last), 2)
     min_lon = round(min(lon_first, lon_last), 2)
     max_lon = round(max(lon_first, lon_last), 2)
 
-    # Plausibilitätsprüfung für DWD ICON-D2 Regular Grid
+    # Plausibilitätsprüfung für DWD ICON-D2 Gebiet
     if not (40 <= min_lat <= 46 and 55 <= max_lat <= 60 and -6 <= min_lon <= 0 and 17 <= max_lon <= 24):
         min_lat, max_lat = 43.18, 58.08
         min_lon, max_lon = -3.94, 20.34
 
-    # Exakte Web-Mercator (EPSG:3857) Entzerrung für Leaflet
-    warped_rgba = reproject_rgba_to_web_mercator(rgba_array, min_lat, max_lat, 1400, 1400)
+    if is_mercator:
+        warped_rgba = rgba_array
+    else:
+        # Falls Scan von Süd nach Nord läuft, vertikal spiegeln (Nord oben)
+        if j_scans_pos == 1:
+            rgba_array = np.flipud(rgba_array)
+        # Exakte Web-Mercator (EPSG:3857) Entzerrung für Leaflet
+        warped_rgba = reproject_rgba_to_web_mercator(rgba_array, min_lat, max_lat, 1400, 1400)
 
     img = Image.fromarray(warped_rgba, mode='RGBA')
     # 100% verlustfreies WebP (Zero Artifacts) mit Alpha-Transparenz
@@ -601,8 +772,12 @@ def render_hourly_precip_diff(grib_curr_path, grib_prev_path, output_webp_path):
         vals_curr, meta = curr_res
         vals_prev, _ = prev_res
 
+        # Bereinige Missing-Values (z.B. 9999) vor der Differenzbildung
+        curr_clean = clean_grib_grid(vals_curr, max_valid=2000.0, min_valid=0.0)
+        prev_clean = clean_grib_grid(vals_prev, max_valid=2000.0, min_valid=0.0)
+
         # Echte stündliche Niederschlagsrate:
-        hourly_rain = np.maximum(0.0, vals_curr - vals_prev)
+        hourly_rain = np.maximum(0.0, curr_clean - prev_clean)
         rgba_array = colorize_precip_rate(hourly_rain)
         return _save_mercator_webp(rgba_array, meta, output_webp_path)
     except Exception as e:
@@ -667,12 +842,19 @@ def process_single_step(step, date_str, hour_str, run_date, param_key, output_di
             # Stunde 0: Transparent
             empty = Image.new('RGBA', (1400, 1400), (0, 0, 0, 0))
             empty.save(output_path, 'WEBP', lossless=True)
-            return step, webp_name, [[43.18, -3.94], [58.08, 20.34]], step_time.isoformat()
+            default_bounds = _ICOSAHEDRAL_MAPPER["bounds"] if _ICOSAHEDRAL_MAPPER else [[43.18, -3.94], [58.08, 20.34]]
+            return step, webp_name, default_bounds, step_time.isoformat()
 
-        grib_curr = download_dwd_file(date_str, hour_str, step, var='tot_prec', temp_dir=temp_dir)
-        grib_prev = download_dwd_file(date_str, hour_str, step - 1, var='tot_prec', temp_dir=temp_dir)
+        # Isoliertes Step-Tempverzeichnis verhindert Race Conditions zwischen parallelen Threads bei step / step-1
+        step_temp_dir = os.path.join(temp_dir, f"step_{step:02d}")
+        grib_curr = download_dwd_file(date_str, hour_str, step, var='tot_prec', temp_dir=step_temp_dir, run_date=run_date)
+        grib_prev = download_dwd_file(date_str, hour_str, step - 1, var='tot_prec', temp_dir=step_temp_dir, run_date=run_date)
         res = render_hourly_precip_diff(grib_curr, grib_prev, output_path) if (grib_curr and grib_prev) else None
         _cleanup_files(grib_curr, grib_prev)
+        try:
+            os.rmdir(step_temp_dir)
+        except Exception:
+            pass
         if res:
             bounds, exact_iso = res
             return step, webp_name, bounds, exact_iso or step_time.isoformat()
@@ -680,8 +862,8 @@ def process_single_step(step, date_str, hour_str, run_date, param_key, output_di
 
     # Spezialfall: Neuschneemenge = großskaliger (snow_gsp) + konvektiver (snow_con) Schneefall
     if param_key == 'snow':
-        grib_gsp = download_dwd_file(date_str, hour_str, step, var='snow_gsp', temp_dir=temp_dir)
-        grib_con = download_dwd_file(date_str, hour_str, step, var='snow_con', temp_dir=temp_dir)
+        grib_gsp = download_dwd_file(date_str, hour_str, step, var='snow_gsp', temp_dir=temp_dir, run_date=run_date)
+        grib_con = download_dwd_file(date_str, hour_str, step, var='snow_con', temp_dir=temp_dir, run_date=run_date)
         res = render_combined_snow(grib_gsp, grib_con, output_path) if grib_gsp else None
         _cleanup_files(grib_gsp, grib_con)
         if res:
@@ -689,7 +871,7 @@ def process_single_step(step, date_str, hour_str, run_date, param_key, output_di
             return step, webp_name, bounds, exact_iso or step_time.isoformat()
         return step, None, None, None
 
-    grib_file = download_dwd_file(date_str, hour_str, step, var=dwd_var, temp_dir=temp_dir)
+    grib_file = download_dwd_file(date_str, hour_str, step, var=dwd_var, temp_dir=temp_dir, run_date=run_date)
     if not grib_file:
         return step, None, None, None
 
@@ -907,6 +1089,10 @@ def main():
         sys.exit(1)
 
     print(f"📅 DWD Modell-Lauf: {date_str} {hour_str}:00 UTC")
+
+    if not init_icosahedral_mercator_mapper(date_str, hour_str, run_date):
+        print("❌ FEHLER: Konnte ICON-D2 Ikosaeder-Gitter nicht initialisieren. Serverdaten bleiben unverändert.")
+        sys.exit(1)
 
     succeeded = []
     failed = []
