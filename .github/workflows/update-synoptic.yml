@@ -28,7 +28,7 @@ jobs:
       - name: Install System Libraries
         run: |
           sudo apt-get update -o Acquire::ForceIPv4=true -y
-          sudo apt-get install -y --no-install-recommends libgeos-dev libproj-dev libeccodes0 bzip2
+          sudo apt-get install -y --no-install-recommends libgeos-dev libproj-dev libeccodes0 libaec0 bzip2
           sudo ln -sf /usr/lib/x86_64-linux-gnu/libeccodes.so.0 /usr/lib/x86_64-linux-gnu/libeccodes.so 2>/dev/null || true
 
       - name: Install Python Dependencies
