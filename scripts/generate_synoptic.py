@@ -525,28 +525,31 @@ def parse_grib_array(grib_bytes, grid_mapper=None):
 def get_latest_ecmwf_run():
     """
     Ermittelt den neuesten vollständigen globalen ECMWF IFS Open-Data-Lauf (0.25°).
-    Prüft step=120 im Hauptstream ('oper', 00 & 12 UTC), damit alle Zeitschritte
-    bis +120h garantiert vollständig vorliegen. Probiert erst ECMWF-Mirror, dann AWS.
+    Prüft primär step=360 (15 Tage) im Hauptstream ('oper', 00 & 12 UTC) mit Fallback
+    auf step=120, damit alle Zeitschritte vollständig vorliegen. Probiert ECMWF-Mirror, dann AWS.
     """
     if not ECMWF_AVAILABLE:
         print("⚠️ ecmwf-opendata nicht installiert.")
         return None, None
 
-    for source in ("ecmwf", "aws"):
-        try:
-            client = EcmwfClient(source=source, model="ifs", resol="0p25")
-            latest_dt = client.latest(
-                stream="oper",
-                type="fc",
-                step=120,
-                levtype="sfc",
-                param="msl"
-            )
-            if latest_dt.tzinfo is None:
-                latest_dt = latest_dt.replace(tzinfo=timezone.utc)
-            return latest_dt, source
-        except Exception as e:
-            print(f"ℹ️ ECMWF Quelle '{source}' Check fehlgeschlagen: {e}")
+    for check_step in (360, 120):
+        for source in ("ecmwf", "aws"):
+            try:
+                client = EcmwfClient(source=source, model="ifs", resol="0p25")
+                latest_dt = client.latest(
+                    stream="oper",
+                    type="fc",
+                    step=check_step,
+                    levtype="sfc",
+                    param="msl"
+                )
+                if latest_dt.tzinfo is None:
+                    latest_dt = latest_dt.replace(tzinfo=timezone.utc)
+                if check_step < 360:
+                    print(f"ℹ️ ECMWF step=360 noch nicht gefunden – Fallback auf step={check_step}.")
+                return latest_dt, source
+            except Exception as e:
+                print(f"ℹ️ ECMWF Quelle '{source}' (step={check_step}) Check fehlgeschlagen: {e}")
 
     return None, None
 
@@ -642,6 +645,9 @@ def fetch_ecmwf_step_data(lead_h, ecmwf_run_date, source="ecmwf"):
     raw_fields = {}
     lats, lons = None, None
 
+    # ECMWF IFS oper liefert 0..144h im 3h-Takt und 150..360h im 6h-Takt
+    tp_interval_h = 3 if lead_h <= 144 else 6
+
     with tempfile.TemporaryDirectory() as tmpdir:
         chunks = [
             ("core", lead_h, {"levtype": "sfc", "param": ["msl", "2t"]}, os.path.join(tmpdir, "sfc.grib2")),
@@ -655,9 +661,9 @@ def fetch_ecmwf_step_data(lead_h, ecmwf_run_date, source="ecmwf"):
                 os.path.join(tmpdir, "winter_sfc.grib2")
             ),
         ]
-        if lead_h > 3:
+        if lead_h > tp_interval_h:
             chunks.append(
-                ("tp_prev", lead_h - 3, {"levtype": "sfc", "param": "tp"}, os.path.join(tmpdir, "winter_tp_prev.grib2"))
+                ("tp_prev", lead_h - tp_interval_h, {"levtype": "sfc", "param": "tp"}, os.path.join(tmpdir, "winter_tp_prev.grib2"))
             )
 
         grib_entries = []
@@ -748,14 +754,14 @@ def fetch_ecmwf_step_data(lead_h, ecmwf_run_date, source="ecmwf"):
     precip_rate = None
     if lead_h > 0 and 'tp' in raw_fields:
         tp_curr = _safe_clean_array(raw_fields['tp'], 0.0, 20.0)
-        if lead_h == 3:
+        if lead_h == tp_interval_h:
             tp_prev = np.zeros_like(tp_curr)
         elif 'tp_prev' in raw_fields:
             tp_prev = _safe_clean_array(raw_fields['tp_prev'], 0.0, 20.0)
         else:
             tp_prev = None
         if tp_prev is not None:
-            precip_rate = np.maximum(0.0, (tp_curr - tp_prev) * 1000.0) / 3.0
+            precip_rate = np.maximum(0.0, (tp_curr - tp_prev) * 1000.0) / float(tp_interval_h)
 
     precip_type = _classify_ecmwf_ptype(raw_fields.get('ptype'), precip_rate, t2m_c)
 
@@ -1134,7 +1140,7 @@ def _draw_winter_legend(fig):
         cb.ax.tick_params(labelsize=7.0, colors='#cbd5e1', length=2, width=0.6, pad=1.5)
 
 
-def render_domain_charts(dom, run_date, lead_h, data, lats, lons, output_base):
+def render_domain_charts(dom, run_date, lead_h, data, lats, lons, output_base, model_label_override=None):
     """
     Rendert alle 5 synoptischen Parameter für genau eine Domain ('europe' oder 'germany')
     und einen Zeitschritt (1600x1000 WebP im WXCharts-Stil).
@@ -1143,6 +1149,7 @@ def render_domain_charts(dom, run_date, lead_h, data, lats, lons, output_base):
         return []
 
     cfg = DOMAIN_CONFIG[dom]
+    effective_model_label = model_label_override or cfg['model_label']
     valid_date = run_date + timedelta(hours=lead_h)
     dlon = max(0.05, abs(float(lons[1] - lons[0])))
 
@@ -1354,7 +1361,7 @@ def render_domain_charts(dom, run_date, lead_h, data, lats, lons, output_base):
 
         # WXCHARTS HEADER OVERLAY (OBEN LINKS; obere rechte Ecke bleibt frei für Web-Badge)
         header_text = (
-            f"localwx.de  •  {cfg['model_label']}  •  {cfg['label']}\n"
+            f"localwx.de  •  {effective_model_label}  •  {cfg['label']}\n"
             f"{spec['title']}\n"
             f"Modell-Lauf: {init_str}   |   Gültig: {valid_str} (+{lead_h:02d}h)"
         )
@@ -1405,6 +1412,8 @@ def render_domain_charts(dom, run_date, lead_h, data, lats, lons, output_base):
             "domain": dom,
             "lead_h": lead_h,
             "file": f"{p}/{dom}/{filename}",
+            "model": effective_model_label,
+            "init_time": run_date.isoformat(),
             "valid_time": valid_date.isoformat(),
             "valid_label": valid_date.strftime("%a %d.%m. %H:%M")
         })
@@ -1415,18 +1424,20 @@ def render_domain_charts(dom, run_date, lead_h, data, lats, lons, output_base):
 def render_step_task(task_args):
     """
     Worker-Task für einen einzelnen Zeitschritt:
-    1. Lädt ECMWF IFS (0.25°) für 'europe' (Nordatlantik & Europa)
-    2. Lädt DWD ICON-EU (0.0625°) für 'germany' (Mitteleuropa)
-    Beide Domains laufen unabhängig, damit ein temporärer Fehler bei einem
-    Anbieter die andere Domain nicht blockiert.
+    1. Lädt ECMWF IFS (0.25°) für 'europe' (0h bis +360h / 15 Tage)
+    2. Für 'germany' (Mitteleuropa):
+       - bis +120h: Hochauflösendes DWD ICON-EU (0.0625°)
+       - ab +126h bis +360h: Nahtlose Fortführung mit den bereits geladenen ECMWF IFS (0.25°) Daten
+         (zeitlich streng monoton nach dem letzten ICON-EU-Zeitpunkt)
     """
     lead_h, dwd_run_iso, grid_mapper_path, ecmwf_run_iso, ecmwf_source, output_base = task_args
     dwd_run_date = datetime.fromisoformat(dwd_run_iso) if dwd_run_iso else None
     ecmwf_run_date = datetime.fromisoformat(ecmwf_run_iso) if ecmwf_run_iso else None
 
     generated_frames = []
+    ecmwf_data, ec_lats, ec_lons = None, None, None
 
-    # 1. Nordatlantik & Europa (ECMWF IFS 0.25°)
+    # 1. Nordatlantik & Europa (ECMWF IFS 0.25°, 0h..+360h)
     if ecmwf_run_date is not None:
         try:
             ecmwf_data, ec_lats, ec_lons = fetch_ecmwf_step_data(lead_h, ecmwf_run_date, source=ecmwf_source)
@@ -1436,15 +1447,41 @@ def render_step_task(task_args):
         except Exception as e:
             print(f"⚠️ ECMWF +{lead_h:02d}h Fehler: {e}")
 
-    # 2. Mitteleuropa (DWD ICON-EU v1 0.0625°)
-    if dwd_run_date is not None and grid_mapper_path:
+    # 2. Mitteleuropa: bis +120h DWD ICON-EU (0.0625°), ab +126h nahtlos ECMWF IFS (0.25°)
+    dwd_available = (dwd_run_date is not None and bool(grid_mapper_path))
+    germany_rendered = False
+
+    if lead_h <= 120 and dwd_available:
         try:
             dwd_data, dwd_lats, dwd_lons = fetch_dwd_step_data(lead_h, dwd_run_date, grid_mapper_path=grid_mapper_path)
-            generated_frames.extend(
-                render_domain_charts('germany', dwd_run_date, lead_h, dwd_data, dwd_lats, dwd_lons, output_base)
-            )
+            dwd_frames = render_domain_charts('germany', dwd_run_date, lead_h, dwd_data, dwd_lats, dwd_lons, output_base)
+            if dwd_frames:
+                generated_frames.extend(dwd_frames)
+                germany_rendered = True
         except Exception as e:
             print(f"⚠️ DWD ICON-EU +{lead_h:02d}h Fehler: {e}")
+
+    if not germany_rendered and ecmwf_data is not None and ecmwf_run_date is not None:
+        # Bei +126h..+360h (oder DWD-Ausfall) nahtlos mit ECMWF IFS fortführen;
+        # Rücksprünge vermeiden, falls ICON-EU (z. B. 06z) zeitlich vor ECMWF (00z) liegt.
+        dwd_max_valid = (dwd_run_date + timedelta(hours=120)) if (dwd_available and lead_h > 120) else None
+        ecmwf_valid = ecmwf_run_date + timedelta(hours=lead_h)
+        if dwd_max_valid is None or ecmwf_valid > dwd_max_valid:
+            try:
+                generated_frames.extend(
+                    render_domain_charts(
+                        'germany',
+                        ecmwf_run_date,
+                        lead_h,
+                        ecmwf_data,
+                        ec_lats,
+                        ec_lons,
+                        output_base,
+                        model_label_override="ECMWF IFS (0.25°)"
+                    )
+                )
+            except Exception as e:
+                print(f"⚠️ ECMWF Mitteleuropa +{lead_h:02d}h Fehler: {e}")
 
     return lead_h, generated_frames
 
@@ -1483,16 +1520,20 @@ def generate_synoptic_dataset():
 
     params = PARAMS_ORDER
     domains = ['europe', 'germany']
-    steps = [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 42, 48, 54, 60, 72, 84, 96, 120]
-    print(f"📦 Verarbeite bis zu {len(steps)} Zeitschritte (0h bis +120h)...")
+    # 0..120h (21 Schritte, inkl. 3h-Kurzfrist) + durchgängig 6h von +126h bis +360h (15 Tage, 61 Schritte gesamt)
+    steps = (
+        [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 42, 48, 54, 60, 72, 84, 96, 120]
+        + list(range(126, 361, 6))
+    )
+    print(f"📦 Verarbeite bis zu {len(steps)} Zeitschritte (0h bis +360h / 15 Tage)...")
 
     manifest = {
         "model": "ECMWF IFS (0.25°) / DWD ICON-EU (0.0625°)",
         "init_time": (ecmwf_run_date or dwd_run_date).isoformat(),
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "aspect_ratio": "16:10",
-        "step_interval_h": 3,
-        "max_lead_h": 120,
+        "step_interval_h": 6,
+        "max_lead_h": 360,
         "parameters": params,
         "domains": domains,
         "domain_meta": {
@@ -1506,7 +1547,9 @@ def generate_synoptic_dataset():
                 "label": DOMAIN_CONFIG['germany']['label'],
                 "model": "DWD ICON-EU",
                 "resolution": "0.0625°",
-                "init_time": dwd_run_date.isoformat() if dwd_run_date else None
+                "init_time": dwd_run_date.isoformat() if dwd_run_date else None,
+                "extended_model": "ECMWF IFS (0.25°)",
+                "extended_from_h": 126
             }
         },
         "steps": steps,
