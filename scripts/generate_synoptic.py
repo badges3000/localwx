@@ -37,11 +37,13 @@ from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_compl
 import numpy as np
 import ftplib
 
-# Scipy für Zentren-Erkennung (Tiefs / Hochs) und Konturglättung
+# Scipy für Zentren-Erkennung (Tiefs / Hochs), Konturglättung & Ikosaeder-Regridding
 try:
     import scipy.ndimage as ndi
+    from scipy.spatial import cKDTree
     SCIPY_AVAILABLE = True
 except ImportError:
+    cKDTree = None
     SCIPY_AVAILABLE = False
 
 # Matplotlib headless backend
@@ -344,52 +346,171 @@ def _decode_grib_message(msg_id, crop_bounds=None):
     return arr, lats, lons
 
 
+DWD_ICON_EU_V1_BASE = "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p"
+_ICON_EU_MAPPER_CACHE = {}
+
+
+def _dwd_icon_eu_v1_url(run_date, param, lead_h, level_hpa=None):
+    """Erzeugt die DWD Open Data v1 URL für ICON-EU (Single-Level oder Pressure-Level in Pa)."""
+    run_iso = run_date.strftime("%Y-%m-%dT%H%%3A00")
+    p = param.upper()
+    if level_hpa is not None:
+        return f"{DWD_ICON_EU_V1_BASE}/{p}/lvt1/100/lv1/{int(level_hpa) * 100}/r/{run_iso}/s/PT{int(lead_h):03d}H00M.grib2"
+    return f"{DWD_ICON_EU_V1_BASE}/{p}/r/{run_iso}/s/PT{int(lead_h):03d}H00M.grib2"
+
+
+def _dwd_head_exists(url, timeout=8):
+    try:
+        req = urllib.request.Request(url, method='HEAD', headers={'User-Agent': 'Mozilla/5.0 (localwx PRO)'})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
 def get_latest_icon_eu_run():
     """
-    Ermittelt den neuesten verfügbaren ICON-EU Modelllauf (00, 06, 12, 18 UTC).
-    DWD benötigt ca. 3h 40min nach Lauf-Initialisierung zur Veröffentlichung.
+    Ermittelt den neuesten vollständigen ICON-EU Modelllauf (00, 06, 12, 18 UTC) auf dem DWD v1 Server.
+    Prüft CLAT/CLON sowie PMSL (+0h und +120h) und fällt bei Verzögerungen bis 24h zurück.
     """
     now = datetime.now(timezone.utc)
-    ref_time = now - timedelta(hours=3, minutes=40)
+    ref_time = now - timedelta(hours=2, minutes=30)
     ref_hour = (ref_time.hour // 6) * 6
-    run_date = ref_time.replace(hour=ref_hour, minute=0, second=0, microsecond=0)
+    latest_candidate = ref_time.replace(hour=ref_hour, minute=0, second=0, microsecond=0)
 
-    date_str = run_date.strftime("%Y%m%d")
-    run_str = f"{run_date.hour:02d}"
-    check_url = f"https://opendata.dwd.de/weather/nwp/icon-eu/grib/{run_str}/pmsl/icon-eu_europe_regular-lat-lon_single-level_{date_str}{run_str}_000_PMSL.grib2.bz2"
+    for i in range(4):
+        cand = latest_candidate - timedelta(hours=6 * i)
+        if (
+            _dwd_head_exists(_dwd_icon_eu_v1_url(cand, 'CLAT', 0)) and
+            _dwd_head_exists(_dwd_icon_eu_v1_url(cand, 'CLON', 0)) and
+            _dwd_head_exists(_dwd_icon_eu_v1_url(cand, 'PMSL', 0)) and
+            _dwd_head_exists(_dwd_icon_eu_v1_url(cand, 'PMSL', 120))
+        ):
+            if i > 0:
+                print(f"ℹ️ Aktuellster DWD ICON-EU Lauf noch nicht vollständig. Verwende stabilen Lauf {cand.strftime('%Y-%m-%d %H:00 UTC')}.")
+            return cand
 
-    try:
-        req = urllib.request.Request(check_url, method='HEAD', headers={'User-Agent': 'Mozilla/5.0 (localwx PRO)'})
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            if resp.status == 200:
-                return run_date
-    except Exception:
-        pass
-
-    fallback_date = run_date - timedelta(hours=6)
-    print(f"ℹ️ DWD-Lauf {run_date.strftime('%Y-%m-%d %H:00 UTC')} noch nicht vollständig. Verwende stabilen Vorlauf {fallback_date.strftime('%Y-%m-%d %H:00 UTC')}.")
-    return fallback_date
+    print("⚠️ Kein vollständiger DWD ICON-EU v1 Lauf in den letzten 24h gefunden.")
+    return None
 
 
 def fetch_dwd_file(url):
-    for _ in range(3):
+    for attempt in range(3):
         try:
             req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (localwx PRO WXCharts)'})
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                compressed = resp.read()
-                return bz2.decompress(compressed)
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                raw = resp.read()
+                return bz2.decompress(raw) if url.endswith('.bz2') else raw
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            time.sleep(0.5)
         except Exception:
             time.sleep(0.5)
     return None
 
 
-def parse_grib_array(grib_bytes):
-    """Parst eine einzelne DWD-GRIB2-Nachricht aus dem Arbeitsspeicher."""
+def _read_grib_1d_values(grib_bytes):
+    if not ECCODES_AVAILABLE or grib_bytes is None:
+        return None
+    msg_id = None
+    try:
+        msg_id = eccodes.codes_new_from_message(grib_bytes)
+        return eccodes.codes_get_values(msg_id)
+    except Exception:
+        return None
+    finally:
+        if msg_id is not None:
+            try:
+                eccodes.codes_release(msg_id)
+            except Exception:
+                pass
+
+
+def build_icon_eu_grid_mapper(run_date, cache_path):
+    """
+    Lädt CLAT/CLON des DWD ICON-EU v1 Ikosaeder-Gitters einmalig und erzeugt eine
+    schnelle Nearest-Neighbor-Lookup-Tabelle auf ein reguläres 0.0625°-Gitter für Mitteleuropa.
+    """
+    if not (ECCODES_AVAILABLE and SCIPY_AVAILABLE and cKDTree is not None) or run_date is None:
+        return None
+
+    t0 = time.time()
+    clat_bytes = fetch_dwd_file(_dwd_icon_eu_v1_url(run_date, 'CLAT', 0))
+    clon_bytes = fetch_dwd_file(_dwd_icon_eu_v1_url(run_date, 'CLON', 0))
+    clat = _read_grib_1d_values(clat_bytes)
+    clon = _read_grib_1d_values(clon_bytes)
+    if clat is None or clon is None or len(clat) != len(clon) or len(clat) < 1000:
+        print("⚠️ Konnte ICON-EU CLAT/CLON Koordinaten nicht dekodieren.")
+        return None
+
+    # Falls Radiant, in Grad umrechnen
+    if np.nanmax(np.abs(clat)) <= 2.0 and np.nanmax(np.abs(clon)) <= 6.5:
+        clat = np.degrees(clat)
+        clon = np.degrees(clon)
+    clon = ((clon + 180.0) % 360.0) - 180.0
+
+    # Reguläres 0.0625°-Zielgitter mit großzügigem Puffer rund um Mitteleuropa (vollständig im ICON-EU-Gebiet)
+    target_lats = np.arange(38.0, 64.0 + 1e-6, 0.0625, dtype=np.float64)
+    target_lons = np.arange(-12.0, 34.0 + 1e-6, 0.0625, dtype=np.float64)
+    lon_2d, lat_2d = np.meshgrid(target_lons, target_lats)
+
+    lat_r = np.radians(clat)
+    lon_r = np.radians(clon)
+    src_xyz = np.column_stack((np.cos(lat_r) * np.cos(lon_r), np.cos(lat_r) * np.sin(lon_r), np.sin(lat_r)))
+
+    t_lat_r = np.radians(lat_2d.ravel())
+    t_lon_r = np.radians(lon_2d.ravel())
+    dst_xyz = np.column_stack((np.cos(t_lat_r) * np.cos(t_lon_r), np.cos(t_lat_r) * np.sin(t_lon_r), np.sin(t_lat_r)))
+
+    tree = cKDTree(src_xyz)
+    _, idx = tree.query(dst_xyz, workers=-1)
+    idx_2d = idx.astype(np.int32).reshape((len(target_lats), len(target_lons)))
+
+    np.savez(
+        cache_path,
+        idx_2d=idx_2d,
+        lats=target_lats,
+        lons=target_lons,
+        n_points=np.int64(len(clat))
+    )
+    print(f"🗺️ ICON-EU Ikosaeder-Regridder bereit ({len(clat):,} Zellen -> {len(target_lats)}x{len(target_lons)} @ 0.0625° in {time.time() - t0:.2f}s)")
+    return cache_path
+
+
+def _load_icon_eu_grid_mapper(cache_path):
+    if not cache_path or not os.path.exists(cache_path):
+        return None
+    if cache_path not in _ICON_EU_MAPPER_CACHE:
+        with np.load(cache_path) as data:
+            _ICON_EU_MAPPER_CACHE[cache_path] = {
+                'idx_2d': data['idx_2d'],
+                'lats': data['lats'],
+                'lons': data['lons'],
+                'n_points': int(data['n_points']),
+            }
+    return _ICON_EU_MAPPER_CACHE[cache_path]
+
+
+def parse_grib_array(grib_bytes, grid_mapper=None):
+    """Parst eine einzelne DWD-GRIB2-Nachricht (v1 Ikosaeder oder reguläres Lat/Lon) aus dem Arbeitsspeicher."""
     if not ECCODES_AVAILABLE or grib_bytes is None:
         return None, None, None
     msg_id = None
     try:
         msg_id = eccodes.codes_new_from_message(grib_bytes)
+        try:
+            grid_template = eccodes.codes_get(msg_id, 'gridDefinitionTemplateNumber')
+        except Exception:
+            grid_template = 0
+
+        if grid_template == 101 and grid_mapper is not None:
+            values = eccodes.codes_get_values(msg_id)
+            if len(values) != grid_mapper['n_points']:
+                return None, None, None
+            arr = values[grid_mapper['idx_2d']]
+            return arr, grid_mapper['lats'], grid_mapper['lons']
+
         return _decode_grib_message(msg_id, crop_bounds=None)
     except Exception:
         return None, None, None
@@ -653,35 +774,39 @@ def fetch_ecmwf_step_data(lead_h, ecmwf_run_date, source="ecmwf"):
     return data, lats, lons
 
 
-def fetch_dwd_step_data(lead_h, date_str, run_str, base_url):
-    """Lädt und dekodiert alle benötigten DWD ICON-EU 0.0625° Felder (inkl. Winter-Übersicht) für einen Zeitschritt."""
-    lead_str = f"{lead_h:03d}"
+def fetch_dwd_step_data(lead_h, run_date, grid_mapper_path=None):
+    """Lädt und dekodiert alle benötigten DWD ICON-EU v1 Felder (inkl. Winter-Übersicht) für einen Zeitschritt."""
+    if run_date is None:
+        return None, None, None
+
+    grid_mapper = _load_icon_eu_grid_mapper(grid_mapper_path)
+
     url_map = {
-        't850': f"{base_url}/t/icon-eu_europe_regular-lat-lon_pressure-level_{date_str}{run_str}_{lead_str}_850_T.grib2.bz2",
-        'fi500': f"{base_url}/fi/icon-eu_europe_regular-lat-lon_pressure-level_{date_str}{run_str}_{lead_str}_500_FI.grib2.bz2",
-        'fi1000': f"{base_url}/fi/icon-eu_europe_regular-lat-lon_pressure-level_{date_str}{run_str}_{lead_str}_1000_FI.grib2.bz2",
-        'fi300': f"{base_url}/fi/icon-eu_europe_regular-lat-lon_pressure-level_{date_str}{run_str}_{lead_str}_300_FI.grib2.bz2",
-        'pmsl': f"{base_url}/pmsl/icon-eu_europe_regular-lat-lon_single-level_{date_str}{run_str}_{lead_str}_PMSL.grib2.bz2",
-        'u300': f"{base_url}/u/icon-eu_europe_regular-lat-lon_pressure-level_{date_str}{run_str}_{lead_str}_300_U.grib2.bz2",
-        'v300': f"{base_url}/v/icon-eu_europe_regular-lat-lon_pressure-level_{date_str}{run_str}_{lead_str}_300_V.grib2.bz2",
-        't2m': f"{base_url}/t_2m/icon-eu_europe_regular-lat-lon_single-level_{date_str}{run_str}_{lead_str}_T_2M.grib2.bz2",
-        'h_snow': f"{base_url}/h_snow/icon-eu_europe_regular-lat-lon_single-level_{date_str}{run_str}_{lead_str}_H_SNOW.grib2.bz2",
+        't850': _dwd_icon_eu_v1_url(run_date, 'T', lead_h, level_hpa=850),
+        'fi500': _dwd_icon_eu_v1_url(run_date, 'FI', lead_h, level_hpa=500),
+        'fi1000': _dwd_icon_eu_v1_url(run_date, 'FI', lead_h, level_hpa=1000),
+        'fi300': _dwd_icon_eu_v1_url(run_date, 'FI', lead_h, level_hpa=300),
+        'pmsl': _dwd_icon_eu_v1_url(run_date, 'PMSL', lead_h),
+        'u300': _dwd_icon_eu_v1_url(run_date, 'U', lead_h, level_hpa=300),
+        'v300': _dwd_icon_eu_v1_url(run_date, 'V', lead_h, level_hpa=300),
+        't2m': _dwd_icon_eu_v1_url(run_date, 'T_2M', lead_h),
+        'h_snow': _dwd_icon_eu_v1_url(run_date, 'H_SNOW', lead_h),
     }
     if lead_h > 0:
         url_map.update({
-            'rain_gsp': f"{base_url}/rain_gsp/icon-eu_europe_regular-lat-lon_single-level_{date_str}{run_str}_{lead_str}_RAIN_GSP.grib2.bz2",
-            'rain_con': f"{base_url}/rain_con/icon-eu_europe_regular-lat-lon_single-level_{date_str}{run_str}_{lead_str}_RAIN_CON.grib2.bz2",
-            'snow_gsp': f"{base_url}/snow_gsp/icon-eu_europe_regular-lat-lon_single-level_{date_str}{run_str}_{lead_str}_SNOW_GSP.grib2.bz2",
-            'snow_con': f"{base_url}/snow_con/icon-eu_europe_regular-lat-lon_single-level_{date_str}{run_str}_{lead_str}_SNOW_CON.grib2.bz2",
-            'ww': f"{base_url}/ww/icon-eu_europe_regular-lat-lon_single-level_{date_str}{run_str}_{lead_str}_WW.grib2.bz2",
+            'rain_gsp': _dwd_icon_eu_v1_url(run_date, 'RAIN_GSP', lead_h),
+            'rain_con': _dwd_icon_eu_v1_url(run_date, 'RAIN_CON', lead_h),
+            'snow_gsp': _dwd_icon_eu_v1_url(run_date, 'SNOW_GSP', lead_h),
+            'snow_con': _dwd_icon_eu_v1_url(run_date, 'SNOW_CON', lead_h),
+            'ww': _dwd_icon_eu_v1_url(run_date, 'WW', lead_h),
         })
     if lead_h > 3:
-        prev_str = f"{lead_h - 3:03d}"
+        prev_h = lead_h - 3
         url_map.update({
-            'prev_rain_gsp': f"{base_url}/rain_gsp/icon-eu_europe_regular-lat-lon_single-level_{date_str}{run_str}_{prev_str}_RAIN_GSP.grib2.bz2",
-            'prev_rain_con': f"{base_url}/rain_con/icon-eu_europe_regular-lat-lon_single-level_{date_str}{run_str}_{prev_str}_RAIN_CON.grib2.bz2",
-            'prev_snow_gsp': f"{base_url}/snow_gsp/icon-eu_europe_regular-lat-lon_single-level_{date_str}{run_str}_{prev_str}_SNOW_GSP.grib2.bz2",
-            'prev_snow_con': f"{base_url}/snow_con/icon-eu_europe_regular-lat-lon_single-level_{date_str}{run_str}_{prev_str}_SNOW_CON.grib2.bz2",
+            'prev_rain_gsp': _dwd_icon_eu_v1_url(run_date, 'RAIN_GSP', prev_h),
+            'prev_rain_con': _dwd_icon_eu_v1_url(run_date, 'RAIN_CON', prev_h),
+            'prev_snow_gsp': _dwd_icon_eu_v1_url(run_date, 'SNOW_GSP', prev_h),
+            'prev_snow_con': _dwd_icon_eu_v1_url(run_date, 'SNOW_CON', prev_h),
         })
 
     raw_bytes = {}
@@ -691,15 +816,15 @@ def fetch_dwd_step_data(lead_h, date_str, run_str, base_url):
             key = fut_map[fut]
             raw_bytes[key] = fut.result()
 
-    t850_arr, lats, lons = parse_grib_array(raw_bytes.get('t850'))
-    fi500_arr, _, _ = parse_grib_array(raw_bytes.get('fi500'))
-    fi1000_arr, _, _ = parse_grib_array(raw_bytes.get('fi1000'))
-    fi300_arr, _, _ = parse_grib_array(raw_bytes.get('fi300'))
-    pmsl_arr, _, _ = parse_grib_array(raw_bytes.get('pmsl'))
-    u300_arr, _, _ = parse_grib_array(raw_bytes.get('u300'))
-    v300_arr, _, _ = parse_grib_array(raw_bytes.get('v300'))
-    t2m_arr, _, _ = parse_grib_array(raw_bytes.get('t2m'))
-    h_snow_arr, _, _ = parse_grib_array(raw_bytes.get('h_snow'))
+    t850_arr, lats, lons = parse_grib_array(raw_bytes.get('t850'), grid_mapper)
+    fi500_arr, _, _ = parse_grib_array(raw_bytes.get('fi500'), grid_mapper)
+    fi1000_arr, _, _ = parse_grib_array(raw_bytes.get('fi1000'), grid_mapper)
+    fi300_arr, _, _ = parse_grib_array(raw_bytes.get('fi300'), grid_mapper)
+    pmsl_arr, _, _ = parse_grib_array(raw_bytes.get('pmsl'), grid_mapper)
+    u300_arr, _, _ = parse_grib_array(raw_bytes.get('u300'), grid_mapper)
+    v300_arr, _, _ = parse_grib_array(raw_bytes.get('v300'), grid_mapper)
+    t2m_arr, _, _ = parse_grib_array(raw_bytes.get('t2m'), grid_mapper)
+    h_snow_arr, _, _ = parse_grib_array(raw_bytes.get('h_snow'), grid_mapper)
 
     if lats is None or lons is None:
         return None, None, None
@@ -713,11 +838,11 @@ def fetch_dwd_step_data(lead_h, date_str, run_str, base_url):
     precip_rate = None
     precip_type = None
     if lead_h > 0:
-        rain_gsp, _, _ = parse_grib_array(raw_bytes.get('rain_gsp'))
-        rain_con, _, _ = parse_grib_array(raw_bytes.get('rain_con'))
-        snow_gsp, _, _ = parse_grib_array(raw_bytes.get('snow_gsp'))
-        snow_con, _, _ = parse_grib_array(raw_bytes.get('snow_con'))
-        ww_arr, _, _ = parse_grib_array(raw_bytes.get('ww'))
+        rain_gsp, _, _ = parse_grib_array(raw_bytes.get('rain_gsp'), grid_mapper)
+        rain_con, _, _ = parse_grib_array(raw_bytes.get('rain_con'), grid_mapper)
+        snow_gsp, _, _ = parse_grib_array(raw_bytes.get('snow_gsp'), grid_mapper)
+        snow_con, _, _ = parse_grib_array(raw_bytes.get('snow_con'), grid_mapper)
+        ww_arr, _, _ = parse_grib_array(raw_bytes.get('ww'), grid_mapper)
 
         if rain_gsp is not None or snow_gsp is not None:
             shape_ref = rain_gsp if rain_gsp is not None else snow_gsp
@@ -732,10 +857,10 @@ def fetch_dwd_step_data(lead_h, date_str, run_str, base_url):
                 rain_prev = np.zeros_like(rain_curr)
                 snow_prev = np.zeros_like(snow_curr)
             else:
-                prg, _, _ = parse_grib_array(raw_bytes.get('prev_rain_gsp'))
-                prc, _, _ = parse_grib_array(raw_bytes.get('prev_rain_con'))
-                psg, _, _ = parse_grib_array(raw_bytes.get('prev_snow_gsp'))
-                psc, _, _ = parse_grib_array(raw_bytes.get('prev_snow_con'))
+                prg, _, _ = parse_grib_array(raw_bytes.get('prev_rain_gsp'), grid_mapper)
+                prc, _, _ = parse_grib_array(raw_bytes.get('prev_rain_con'), grid_mapper)
+                psg, _, _ = parse_grib_array(raw_bytes.get('prev_snow_gsp'), grid_mapper)
+                psc, _, _ = parse_grib_array(raw_bytes.get('prev_snow_con'), grid_mapper)
                 rain_prev = (
                     (_safe_clean_array(prg, 0.0, 5000.0) if prg is not None else 0.0)
                     + (_safe_clean_array(prc, 0.0, 5000.0) if prc is not None else 0.0)
@@ -1295,8 +1420,8 @@ def render_step_task(task_args):
     Beide Domains laufen unabhängig, damit ein temporärer Fehler bei einem
     Anbieter die andere Domain nicht blockiert.
     """
-    lead_h, dwd_date_str, dwd_run_str, dwd_run_iso, dwd_base_url, ecmwf_run_iso, ecmwf_source, output_base = task_args
-    dwd_run_date = datetime.fromisoformat(dwd_run_iso)
+    lead_h, dwd_run_iso, grid_mapper_path, ecmwf_run_iso, ecmwf_source, output_base = task_args
+    dwd_run_date = datetime.fromisoformat(dwd_run_iso) if dwd_run_iso else None
     ecmwf_run_date = datetime.fromisoformat(ecmwf_run_iso) if ecmwf_run_iso else None
 
     generated_frames = []
@@ -1311,14 +1436,15 @@ def render_step_task(task_args):
         except Exception as e:
             print(f"⚠️ ECMWF +{lead_h:02d}h Fehler: {e}")
 
-    # 2. Mitteleuropa (DWD ICON-EU 0.0625°)
-    try:
-        dwd_data, dwd_lats, dwd_lons = fetch_dwd_step_data(lead_h, dwd_date_str, dwd_run_str, dwd_base_url)
-        generated_frames.extend(
-            render_domain_charts('germany', dwd_run_date, lead_h, dwd_data, dwd_lats, dwd_lons, output_base)
-        )
-    except Exception as e:
-        print(f"⚠️ DWD ICON-EU +{lead_h:02d}h Fehler: {e}")
+    # 2. Mitteleuropa (DWD ICON-EU v1 0.0625°)
+    if dwd_run_date is not None and grid_mapper_path:
+        try:
+            dwd_data, dwd_lats, dwd_lons = fetch_dwd_step_data(lead_h, dwd_run_date, grid_mapper_path=grid_mapper_path)
+            generated_frames.extend(
+                render_domain_charts('germany', dwd_run_date, lead_h, dwd_data, dwd_lats, dwd_lons, output_base)
+            )
+        except Exception as e:
+            print(f"⚠️ DWD ICON-EU +{lead_h:02d}h Fehler: {e}")
 
     return lead_h, generated_frames
 
@@ -1329,7 +1455,7 @@ def render_step_task(task_args):
 
 def generate_synoptic_dataset():
     start_time = time.time()
-    print("🚀 Starte Hybrid Synoptik- & Modellkarten Generator (ECMWF IFS + DWD ICON-EU)...")
+    print("🚀 Starte Hybrid Synoptik- & Modellkarten Generator (ECMWF IFS + DWD ICON-EU v1)...")
 
     setup_cartopy_offline()
 
@@ -1337,15 +1463,23 @@ def generate_synoptic_dataset():
     os.makedirs(output_base, exist_ok=True)
 
     dwd_run_date = get_latest_icon_eu_run()
-    dwd_date_str = dwd_run_date.strftime("%Y%m%d")
-    dwd_run_str = f"{dwd_run_date.hour:02d}"
-    print(f"📡 DWD ICON-EU (Mitteleuropa):    {dwd_run_date.strftime('%Y-%m-%d %H:00 UTC')}")
+    grid_mapper_path = None
+    if dwd_run_date is not None:
+        print(f"📡 DWD ICON-EU (Mitteleuropa):    {dwd_run_date.strftime('%Y-%m-%d %H:00 UTC')}")
+        tmp_mapper_path = os.path.join(tempfile.gettempdir(), "localwx_icon_eu_grid_map.npz")
+        grid_mapper_path = build_icon_eu_grid_mapper(dwd_run_date, tmp_mapper_path)
+    else:
+        print("⚠️ Kein DWD ICON-EU Lauf verfügbar — es werden nur ECMWF IFS Karten gerendert.")
 
     ecmwf_run_date, ecmwf_source = get_latest_ecmwf_run()
     if ecmwf_run_date is not None:
         print(f"🌍 ECMWF IFS (Nordatlantik/EU):   {ecmwf_run_date.strftime('%Y-%m-%d %H:00 UTC')} (Quelle: {ecmwf_source})")
     else:
         print("⚠️ Kein ECMWF IFS Lauf ermittelt — es werden nur DWD ICON-EU Karten gerendert.")
+
+    if dwd_run_date is None and ecmwf_run_date is None:
+        print("❌ FEHLER: Weder DWD ICON-EU noch ECMWF IFS verfügbar. Serverdaten bleiben unverändert.")
+        raise SystemExit(1)
 
     params = PARAMS_ORDER
     domains = ['europe', 'germany']
@@ -1372,41 +1506,53 @@ def generate_synoptic_dataset():
                 "label": DOMAIN_CONFIG['germany']['label'],
                 "model": "DWD ICON-EU",
                 "resolution": "0.0625°",
-                "init_time": dwd_run_date.isoformat()
+                "init_time": dwd_run_date.isoformat() if dwd_run_date else None
             }
         },
         "steps": steps,
         "frames": {p: {dom: [] for dom in domains} for p in params}
     }
 
-    dwd_base_url = f"https://opendata.dwd.de/weather/nwp/icon-eu/grib/{dwd_run_str}"
+    dwd_run_iso = dwd_run_date.isoformat() if dwd_run_date else None
     ecmwf_run_iso = ecmwf_run_date.isoformat() if ecmwf_run_date else None
 
     task_args_list = [
-        (lead_h, dwd_date_str, dwd_run_str, dwd_run_date.isoformat(), dwd_base_url, ecmwf_run_iso, ecmwf_source, output_base)
+        (lead_h, dwd_run_iso, grid_mapper_path, ecmwf_run_iso, ecmwf_source, output_base)
         for lead_h in steps
     ]
 
     max_procs = min(os.cpu_count() or 4, 4)
     print(f"⚡ Starte Multiprocess-Rendering mit {max_procs} Workern...")
 
-    with ProcessPoolExecutor(max_workers=max_procs) as executor:
-        futures = {executor.submit(render_step_task, args): args[0] for args in task_args_list}
-        completed = 0
-        for future in as_completed(futures):
-            lead_h = futures[future]
+    try:
+        with ProcessPoolExecutor(max_workers=max_procs) as executor:
+            futures = {executor.submit(render_step_task, args): args[0] for args in task_args_list}
+            completed = 0
+            for future in as_completed(futures):
+                lead_h = futures[future]
+                try:
+                    _, frames = future.result()
+                    for f in frames:
+                        manifest["frames"][f["param"]][f["domain"]].append(f)
+                    completed += 1
+                    print(f"   ↳ [{completed}/{len(steps)}] Zeitschritt +{lead_h:02d}h ({len(frames)} Karten) fertiggestellt.")
+                except Exception as e:
+                    print(f"⚠️ Fehler bei Zeitschritt +{lead_h}h: {e}")
+    finally:
+        if grid_mapper_path and os.path.exists(grid_mapper_path):
             try:
-                _, frames = future.result()
-                for f in frames:
-                    manifest["frames"][f["param"]][f["domain"]].append(f)
-                completed += 1
-                print(f"   ↳ [{completed}/{len(steps)}] Zeitschritt +{lead_h:02d}h ({len(frames)} Karten) fertiggestellt.")
-            except Exception as e:
-                print(f"⚠️ Fehler bei Zeitschritt +{lead_h}h: {e}")
+                os.remove(grid_mapper_path)
+            except Exception:
+                pass
 
     for p in params:
         for dom in domains:
             manifest["frames"][p][dom].sort(key=lambda x: x['lead_h'])
+
+    total_frames = sum(len(manifest["frames"][p][dom]) for p in params for dom in domains)
+    if total_frames < 10:
+        print(f"❌ ABBRUCH: Nur {total_frames} synoptische Karten gerendert. Bestehende Serverdaten werden NICHT überschrieben!")
+        raise SystemExit(1)
 
     available_steps = sorted(list(set(
         f["lead_h"] for p in params for dom in domains for f in manifest["frames"][p][dom]
@@ -1420,7 +1566,7 @@ def generate_synoptic_dataset():
         json.dump(manifest, f, indent=2, ensure_ascii=False)
 
     duration = round(time.time() - start_time, 1)
-    print(f"✅ Synoptische Modellkarten in {duration}s erfolgreich generiert!")
+    print(f"✅ {total_frames} synoptische Modellkarten in {duration}s erfolgreich generiert!")
 
     upload_synoptic_to_ftp(output_base)
 
@@ -1461,6 +1607,7 @@ def upload_synoptic_to_ftp(local_dir):
                 pass
 
     uploaded_count = 0
+    root_json_files = []
     for root, dirs, files in os.walk(local_dir):
         rel_dir = os.path.relpath(root, local_dir)
         if rel_dir != ".":
@@ -1474,7 +1621,10 @@ def upload_synoptic_to_ftp(local_dir):
                 except Exception:
                     pass
 
-        for file in files:
+        for file in sorted(files):
+            if rel_dir == "." and file.endswith('.json'):
+                root_json_files.append(file)
+                continue
             if file.endswith('.webp') or file.endswith('.json'):
                 full_path = os.path.join(root, file)
                 with open(full_path, 'rb') as f_in:
@@ -1485,6 +1635,13 @@ def upload_synoptic_to_ftp(local_dir):
             depth = len(rel_dir.split(os.sep))
             for _ in range(depth):
                 ftp.cwd('..')
+
+    # manifest.json ganz zum Schluss hochladen, nachdem alle Bilder liegen
+    for file in root_json_files:
+        full_path = os.path.join(local_dir, file)
+        with open(full_path, 'rb') as f_in:
+            ftp.storbinary(f"STOR {file}", f_in)
+            uploaded_count += 1
 
     ftp.quit()
     print(f"✅ {uploaded_count} synoptische Modellkarten erfolgreich nach data/synoptic/ hochgeladen!")
